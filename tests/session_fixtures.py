@@ -40,10 +40,41 @@ def prompt(cwd: str, text: str) -> dict[str, Any]:
 
 def assistant_text(cwd: str, text: str) -> dict[str, Any]:
     return {
+        "parentUuid": None,
         "isSidechain": False,
         "type": "assistant",
         "message": {"role": "assistant", "stop_reason": "end_turn", "content": [{"type": "text", "text": text}]},
         "entrypoint": "claude-desktop",
+        "cwd": cwd,
+    }
+
+
+def tool_use(cwd: str, name: str, tool_input: dict[str, Any], tool_id: str = "toolu_1") -> dict[str, Any]:
+    """A tool call of Claude's, keys in Claude Code's order (`type` after `message`)."""
+    return {
+        "parentUuid": None,
+        "isSidechain": False,
+        "message": {
+            "model": "claude-opus",
+            "type": "message",
+            "role": "assistant",
+            "content": [{"type": "tool_use", "id": tool_id, "name": name, "input": tool_input}],
+        },
+        "type": "assistant",
+        "uuid": "u-1",
+        "cwd": cwd,
+    }
+
+
+def tool_result(cwd: str, content: str, tool_id: str = "toolu_1") -> dict[str, Any]:
+    """The result of a tool call, keys in Claude Code's order."""
+    return {
+        "parentUuid": None,
+        "isSidechain": False,
+        "promptId": "p-1",
+        "type": "user",
+        "message": {"role": "user", "content": [{"tool_use_id": tool_id, "type": "tool_result", "content": content}]},
+        "toolUseResult": {"stdout": content},
         "cwd": cwd,
     }
 
@@ -73,8 +104,9 @@ def json_line(value: dict[str, Any]) -> str:
 
 
 def transcript_line(session_id: str, line: dict[str, Any]) -> str:
-    """One transcript line exactly as `write_transcript` writes it (sessionId first, compact JSON)."""
-    return json_line({"sessionId": session_id, **line})
+    """One transcript line exactly as `write_transcript` writes it (compact JSON, `sessionId` after
+    the first keys as Claude Code writes it, so lines with `parentUuid` still start with it)."""
+    return json_line({**line, "sessionId": session_id})
 
 
 def write_transcript(home: str, session_id: str, lines: list[dict[str, Any]], mtime_ms: float | None = None) -> str:

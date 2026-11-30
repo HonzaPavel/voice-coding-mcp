@@ -9,7 +9,8 @@ Transcript reading is synchronous (`read_transcript_meta`, `read_live_sessions`,
 `list_sessions` runs the scan in `asyncio.to_thread`. Byte offsets and sizes are bytes, so read
 transcripts in binary and decode complete lines as UTF-8 (`errors="replace"`). Substring checks
 such as `'"type":"user"'` rely on Claude Code writing compact JSON. The metadata cache (by path,
-mtime and size) is module level and guarded by a lock, since scans run in worker threads.
+mtime and size) is module level and guarded by a lock, since scans run in worker threads. Searching
+the sessions by content lives in `session_search.py` and shares `Scan`.
 Directory listings are sorted, so sessions with equal mtimes keep a stable order.
 """
 
@@ -25,7 +26,7 @@ import re
 import stat
 import threading
 import time
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -103,6 +104,8 @@ class SessionInfo:
     """Transcript mtime in ms."""
     transcript_path: str
     live: LiveSession | None
+    titles: tuple[str, ...] = ()
+    """Every title the session is known by (the listed one first), searched by `search_sessions`."""
 
 
 @dataclass
@@ -154,19 +157,46 @@ def _prompt_text(content: object) -> str | None:
 _ENTRY_ORIGINS_OWNER = frozenset({"human", "sdk"})
 
 
-def _is_owner_prompt(entry: dict[str, Any], text: str) -> bool:
-    """A prompt the owner typed (not a tool result, command, notification or peer message)."""
-    if entry.get("isMeta") is True or entry.get("isSidechain") is True:
-        return False
+_REPLY_RE = re.compile(r"\A\s*<!-- reply [0-9]+ -->\s*")
+"""The marker the desktop app puts before a prompt that replies to part of Claude's answer (the
+quoted part follows as `> ` lines, then what the owner typed)."""
+
+
+@dataclass(frozen=True)
+class OwnerPrompt:
+    text: str
+    """Without a reply marker."""
+    reply: bool
+    """The prompt started with a reply marker (`<!-- reply N -->`)."""
+
+
+def owner_prompts(entry: dict[str, Any], *, first_only: bool = False) -> list[OwnerPrompt]:
+    """The text blocks of a transcript line that are prompts the owner typed: not meta lines,
+    sidechains, tool results, commands, notifications or peer messages (`turnOrigin` only `human` or
+    `sdk`, nothing starting with `<` once a reply marker is removed). `first_only` judges only the
+    line's first text block."""
+    if entry.get("type") != "user" or entry.get("isMeta") is True or entry.get("isSidechain") is True:
+        return []
     origin = entry.get("turnOrigin")
     if origin is not None and origin not in _ENTRY_ORIGINS_OWNER:
-        return False
-    trimmed = text.strip()
-    return (
-        bool(trimmed)
-        and not trimmed.startswith("<")
-        and not trimmed.startswith("Another Claude session sent a message")
+        return []
+    message = entry.get("message")
+    content = message.get("content") if isinstance(message, dict) else None
+    blocks = [b for b in content if isinstance(b, dict)] if isinstance(content, list) else []
+    if any(b.get("type") == "tool_result" for b in blocks):
+        return []
+    texts = (
+        [content]
+        if isinstance(content, str)
+        else [b["text"] for b in blocks if b.get("type") == "text" and isinstance(b.get("text"), str)]
     )
+    out: list[OwnerPrompt] = []
+    for text in texts[:1] if first_only else texts:
+        marker = _REPLY_RE.match(text)
+        trimmed = text[marker.end() :].strip() if marker else text.strip()
+        if trimmed and not trimmed.startswith("<") and not trimmed.startswith("Another Claude session sent a message"):
+            out.append(OwnerPrompt(trimmed, marker is not None))
+    return out
 
 
 _META_TYPES = ('"type":"custom-title"', '"type":"agent-name"', '"type":"ai-title"', '"type":"relocated"')
@@ -251,8 +281,11 @@ def read_transcript_meta(path: str, size: int | None = None) -> TranscriptMeta:
             # Any prompt (not a tool result) tells who drives the session: "sdk-cli" is `claude -p`.
             if isinstance(content, str) and isinstance(entry.get("entrypoint"), str):
                 meta.last_entrypoint = entry["entrypoint"]
-            if meta.first_prompt is None and _is_owner_prompt(entry, text):
-                meta.first_prompt = text
+            if meta.first_prompt is None:
+                # The listing names sessions after a plain prompt, not a reply to part of an answer.
+                first = owner_prompts(entry, first_only=True)
+                if first and not first[0].reply:
+                    meta.first_prompt = text
     return meta
 
 
@@ -389,6 +422,12 @@ _meta_cache_lock = threading.Lock()
 """Guards `_meta_cache`: concurrent scans run in different worker threads."""
 
 
+def clear_meta_cache() -> None:
+    """Empties the metadata cache (for tests and measurements)."""
+    with _meta_cache_lock:
+        _meta_cache.clear()
+
+
 async def list_sessions(options: ListSessionsOptions) -> list[SessionInfo]:
     """Recent sessions whose cwd lies strictly inside an allowed root, newest first. Headless runs
     (latest prompt entrypoint "sdk-cli") and `exclude_ids` are left out, unless in `include`."""
@@ -398,102 +437,170 @@ async def list_sessions(options: ListSessionsOptions) -> list[SessionInfo]:
 def _list_sessions_sync(options: ListSessionsOptions) -> list[SessionInfo]:
     now = options.now if options.now is not None else now_ms()
     cutoff = now - options.days * DAY_MS
-    roots = [_real_or(root) for root in options.project_roots]
-    live = options.live if options.live is not None else read_live_sessions(options.claude_home)
-    projects_dir = os.path.join(options.claude_home, "projects")
-    try:
-        dirs = sorted(os.listdir(projects_dir))
-    except OSError:
-        return []
+    scan = Scan.of(options)
     sessions: list[SessionInfo] = []
-    seen: set[str] = set()
-    for directory in dirs:
-        try:
-            files = sorted(os.listdir(os.path.join(projects_dir, directory)))
-        except OSError:
+    for candidate in scan.candidates():
+        if candidate.mtime_ms < cutoff:
             continue
-        for file in files:
-            if not file.endswith(".jsonl"):
-                continue
-            session_id = file[: -len(".jsonl")]
-            if not is_session_id(session_id):
-                continue  # never pass a name that is not a session id on to --resume
-            included = session_id in options.include
-            if session_id in options.exclude_ids and not included:
-                continue
-            path = os.path.join(projects_dir, directory, file)
-            try:
-                info = os.stat(path)
-            except OSError:
-                continue
-            mtime_ms = info.st_mtime_ns / 1_000_000
-            if not stat.S_ISREG(info.st_mode) or mtime_ms < cutoff:
-                continue
-            with _meta_cache_lock:
-                cached = _meta_cache.get(path)
-            if cached is None or cached.mtime_ns != info.st_mtime_ns or cached.size != info.st_size:
-                try:
-                    meta = read_transcript_meta(path, info.st_size)
-                except OSError:
-                    continue
-                cached = _CachedMeta(info.st_mtime_ns, info.st_size, meta, _real_or(meta.cwd) if meta.cwd else None)
-                with _meta_cache_lock:
-                    _meta_cache[path] = cached
-            seen.add(path)
-            meta = cached.meta
-            cwd = cached.real_cwd
-            if not cwd or (meta.last_entrypoint == "sdk-cli" and not included):
-                continue
-            root = next((r for r in roots if is_inside(cwd, r)), None)
-            if root is None:
-                continue
-            project = os.path.relpath(cwd, root).split(os.sep)[0]
-            if not project or project.startswith("."):
-                continue
-            live_info = live.get(session_id)
-            live_name = live_info.name if live_info else None
-            if included:
-                title: str | None = options.include[session_id]
-            else:
-                title = meta.custom_title or meta.agent_name or live_name or meta.ai_title
-            if title:
-                name = clip_words(title, NAME_MAX)
-            elif meta.first_prompt:
-                name = f"{project}: {clip_words(meta.first_prompt, PROMPT_IN_NAME)}"
-            else:
-                name = project
-            sessions.append(
-                SessionInfo(
-                    id=session_id,
-                    name=name,
-                    titled=bool(title),
-                    project=project,
-                    cwd=cwd,
-                    last_activity_ms=mtime_ms,
-                    transcript_path=path,
-                    live=live_info,
-                )
-            )
-    # Only transcripts of this scan stay cached (another scan's entries are only read again).
-    with _meta_cache_lock:
-        for stale in [path for path in _meta_cache if path not in seen]:
-            del _meta_cache[stale]
+        info = scan.session_info(candidate)
+        if info is not None:
+            sessions.append(info)
+    scan.prune()
     return sorted(sessions, key=lambda s: -s.last_activity_ms)
 
 
-def unique_by_name(sessions: Sequence[SessionInfo]) -> list[SessionInfo]:
-    """One session per name (compact form): the running one, else the most recent. Newest first."""
+@dataclass(frozen=True)
+class Candidate:
+    session_id: str
+    path: str
+    mtime_ns: int
+    size: int
+
+    @property
+    def mtime_ms(self) -> float:
+        return self.mtime_ns / 1_000_000
+
+
+@dataclass
+class Scan:
+    """One pass over the transcripts: the eligibility rules shared by the listing and the search."""
+
+    options: ListSessionsOptions
+    roots: list[str]
+    live: Mapping[str, LiveSession]
+    present: set[str] = field(default_factory=set)
+    """Every transcript path seen on disk (for pruning the caches)."""
+    listed: bool = False
+    """The projects directory could be listed (only then is pruning safe)."""
+
+    @classmethod
+    def of(cls, options: ListSessionsOptions) -> Scan:
+        live = options.live if options.live is not None else read_live_sessions(options.claude_home)
+        return cls(options, [_real_or(root) for root in options.project_roots], live)
+
+    def candidate(self, path: str) -> Candidate | None:
+        """The transcript at `path` when its name is a session id that is not excluded and it is a
+        regular file (recorded as present)."""
+        session_id = os.path.basename(path).removesuffix(".jsonl")
+        if not path.endswith(".jsonl") or not is_session_id(session_id):
+            return None  # never pass a name that is not a session id on to --resume
+        if session_id in self.options.exclude_ids and session_id not in self.options.include:
+            return None
+        try:
+            info = os.stat(path)
+        except OSError:
+            return None
+        if not stat.S_ISREG(info.st_mode):
+            return None
+        self.present.add(path)
+        return Candidate(session_id, path, info.st_mtime_ns, info.st_size)
+
+    def candidates(self) -> list[Candidate]:
+        """Top-level transcripts with a UUID-shaped name that are not excluded, in directory order."""
+        projects_dir = os.path.join(self.options.claude_home, "projects")
+        try:
+            dirs = sorted(os.listdir(projects_dir))
+        except OSError:
+            return []
+        self.listed = True
+        out: list[Candidate] = []
+        for directory in dirs:
+            try:
+                files = sorted(os.listdir(os.path.join(projects_dir, directory)))
+            except OSError:
+                continue
+            for file in files:
+                found = self.candidate(os.path.join(projects_dir, directory, file))
+                if found is not None:
+                    out.append(found)
+        return out
+
+    def session_info(self, candidate: Candidate) -> SessionInfo | None:
+        """The listed session of a transcript, None when it is not eligible (cwd outside the allowed
+        roots, a headless run) or cannot be read. Reads the metadata through the cache."""
+        session_id = candidate.session_id
+        included = session_id in self.options.include
+        path = candidate.path
+        with _meta_cache_lock:
+            cached = _meta_cache.get(path)
+        if cached is None or cached.mtime_ns != candidate.mtime_ns or cached.size != candidate.size:
+            try:
+                meta = read_transcript_meta(path, candidate.size)
+            except OSError:
+                return None
+            cached = _CachedMeta(candidate.mtime_ns, candidate.size, meta, _real_or(meta.cwd) if meta.cwd else None)
+            with _meta_cache_lock:
+                _meta_cache[path] = cached
+        meta = cached.meta
+        cwd = cached.real_cwd
+        if not cwd or (meta.last_entrypoint == "sdk-cli" and not included):
+            return None
+        root = next((r for r in self.roots if is_inside(cwd, r)), None)
+        if root is None:
+            return None
+        project = os.path.relpath(cwd, root).split(os.sep)[0]
+        if not project or project.startswith("."):
+            return None
+        live_info = self.live.get(session_id)
+        live_name = live_info.name if live_info else None
+        if included:
+            title: str | None = self.options.include[session_id]
+        else:
+            title = meta.custom_title or meta.agent_name or live_name or meta.ai_title
+        if title:
+            name = clip_words(title, NAME_MAX)
+        elif meta.first_prompt:
+            name = f"{project}: {clip_words(meta.first_prompt, PROMPT_IN_NAME)}"
+        else:
+            name = project
+        titles = tuple(
+            dict.fromkeys(t for t in (title, meta.custom_title, meta.agent_name, live_name, meta.ai_title) if t)
+        )
+        return SessionInfo(
+            id=session_id,
+            name=name,
+            titled=bool(title),
+            project=project,
+            cwd=cwd,
+            last_activity_ms=candidate.mtime_ms,
+            transcript_path=path,
+            live=live_info,
+            titles=titles,
+        )
+
+    def prune(self) -> None:
+        """Drops cached metadata of transcripts that are gone (or excluded)."""
+        if not self.listed:
+            return
+        with _meta_cache_lock:
+            for stale in [path for path in _meta_cache if path not in self.present]:
+                del _meta_cache[stale]
+
+
+async def sessions_at(options: ListSessionsOptions, paths: Sequence[str]) -> list[SessionInfo]:
+    """The eligible sessions of these transcripts, whatever their age (sessions a search found)."""
+    return await asyncio.to_thread(_sessions_at_sync, options, paths)
+
+
+def _sessions_at_sync(options: ListSessionsOptions, paths: Sequence[str]) -> list[SessionInfo]:
+    scan = Scan.of(options)
+    candidates = [c for c in map(scan.candidate, paths) if c is not None]
+    found = [info for info in map(scan.session_info, candidates) if info is not None]
+    return sorted(found, key=lambda s: -s.last_activity_ms)
+
+
+def unique_by_name(sessions: Sequence[SessionInfo], prefer: Collection[str] = ()) -> list[SessionInfo]:
+    """One session per name (compact form): one whose id is in `prefer` (for example shown by the
+    latest answer), else the running one, else the most recent. Newest first."""
     by_name: dict[str, SessionInfo] = {}
+
+    def key_of(s: SessionInfo) -> tuple[bool, bool, float]:
+        return (s.id in prefer, s.live is not None, s.last_activity_ms)
+
     for session in sessions:
         key = compact_name(session.name)
         current = by_name.get(key)
-        better = (
-            current is None
-            or (current.live is None and session.live is not None)
-            or (
-                (current.live is None) == (session.live is None) and session.last_activity_ms > current.last_activity_ms
-            )
-        )
+        better = current is None or key_of(session) > key_of(current)
         if better:
             by_name[key] = session
     return sorted(by_name.values(), key=lambda s: -s.last_activity_ms)
@@ -502,15 +609,18 @@ def unique_by_name(sessions: Sequence[SessionInfo]) -> list[SessionInfo]:
 _ID_RE = re.compile(r"[0-9a-f-]{6,36}")
 
 
-def match_session(sessions: Sequence[SessionInfo], spoken: str) -> MatchResult[SessionInfo]:
+def match_session(
+    sessions: Sequence[SessionInfo], spoken: str, prefer: Collection[str] = ()
+) -> MatchResult[SessionInfo]:
     """Session id or unique id prefix (>= 6 chars), exact name, exact project name (its newest
-    session), then fuzzy matching on names and then on project names. Path-like input never matches."""
+    session), then fuzzy matching on names and then on project names. Path-like input never matches.
+    Among sessions sharing a name, one in `prefer` wins (see `unique_by_name`)."""
     query = spoken.strip().lower()
     if _ID_RE.fullmatch(query):
         by_id = [s for s in sessions if s.id.startswith(query)]
         if len(by_id) == 1:
             return MatchOk(item=by_id[0])
-    unique = unique_by_name(sessions)
+    unique = unique_by_name(sessions, prefer)
     if is_path_like(spoken):
         return MatchFailed(reason="not_found", candidates=[s.name for s in unique])
     compact = compact_name(spoken)

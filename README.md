@@ -132,7 +132,7 @@ VPS mode: phone, Claude app (voice) -> Anthropic -> HTTPS (Caddy, Let's Encrypt)
 - `list_projects`: project names.
 - `run_task`, `run_tasks_parallel`: run Claude Code in a project (`run_tasks_parallel` takes up to 3 tasks per call; by default 2 run at the same time and the rest wait, see `tasks.maxConcurrent`); short tasks answer directly, longer ones return a task number.
 - `get_task_result`, `list_tasks`, `cancel_task`: follow and cancel tasks.
-- `list_sessions`, `ask_session_readonly`, `send_message_to_session`: your own Claude Code sessions on the same machine (Mac mode): list them, ask a read-only copy, or pass a message into a running one.
+- `list_sessions`, `ask_session_readonly`, `send_message_to_session`: your own Claude Code sessions on the same machine (Mac mode): list them, find one by what was said in it or what it read or ran (any age), ask a read-only copy, or pass a message into a running one.
 - `resume_task_in_remote_control`: reopen a finished task with [Remote Control](docs/REFERENCE.md#terms), so you can continue it by typing in the Claude app.
 - `run_task` with `remote_control`: start a task as a new Remote Control session you can watch, approve and continue in the Claude app (ask for it by voice, for example "run it so I can follow it on the phone").
 
