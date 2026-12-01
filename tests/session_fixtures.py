@@ -98,6 +98,60 @@ def peer_message(cwd: str, from_name: str, text: str) -> dict[str, Any]:
     }
 
 
+def queued_message(from_name: str, text: str) -> dict[str, Any]:
+    """The `queue-operation` line Claude Code writes when a message from another session comes in,
+    before the `user` line of `peer_message`."""
+    return {
+        "type": "queue-operation",
+        "operation": "enqueue",
+        "content": (
+            f'<cross-session-message from="uds:/tmp/cc-socks/1.sock" from-name="{from_name}" from-mode="prompting">\n'
+            f"{text}\n</cross-session-message>"
+        ),
+    }
+
+
+def compact_boundary(cwd: str) -> dict[str, Any]:
+    """The system line that starts the compacted conversation (auto compaction)."""
+    return {
+        "parentUuid": None,
+        "logicalParentUuid": "u-before",
+        "isSidechain": False,
+        "type": "system",
+        "subtype": "compact_boundary",
+        "content": "Conversation compacted",
+        "level": "info",
+        "compactMetadata": {"trigger": "auto", "precomputed": True},
+        "uuid": "u-boundary",
+        "cwd": cwd,
+    }
+
+
+def compact_summary(cwd: str) -> dict[str, Any]:
+    """The summary after a compact boundary; Claude Code marks it as the owner's (`turnOrigin`)."""
+    return {
+        "parentUuid": "u-boundary",
+        "isSidechain": False,
+        "type": "user",
+        "message": {"role": "user", "content": "This session is being continued from a previous conversation."},
+        "isVisibleInTranscriptOnly": True,
+        "isCompactSummary": True,
+        "uuid": "u-summary",
+        "turnOrigin": "human",
+        "cwd": cwd,
+    }
+
+
+def stop_hook_summary() -> dict[str, Any]:
+    """The system line that ends a turn once the stop hooks ran."""
+    return {"isSidechain": False, "type": "system", "subtype": "stop_hook_summary"}
+
+
+def at(line: dict[str, Any], timestamp: str) -> dict[str, Any]:
+    """`line` with Claude Code's `timestamp` (ISO 8601, UTC)."""
+    return {**line, "timestamp": timestamp}
+
+
 def json_line(value: dict[str, Any]) -> str:
     """Compact JSON (no spaces), without the newline."""
     return json.dumps(value, separators=(",", ":"), ensure_ascii=False)
