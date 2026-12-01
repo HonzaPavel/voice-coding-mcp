@@ -30,7 +30,7 @@ from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
-from .clock import DAY_MS, SECOND_MS, now_ms
+from .clock import DAY_MS, SECOND_MS, now_ms, parse_iso
 from .log import Logger
 from .projects import MatchFailed, MatchOk, MatchResult, compact_name, is_inside, is_path_like, match_by_name
 from .text import ELLIPSIS
@@ -700,8 +700,20 @@ def _may_end_reply(line: str) -> bool:
     return '"type":"system"' in line and any(subtype in line for subtype in _REPLY_SYSTEM_SUBTYPES)
 
 
+def _written_at(entry: dict[str, Any]) -> int | None:
+    """Epoch ms of a transcript line's `timestamp`, None when it has none."""
+    value = entry.get("timestamp")
+    return parse_iso(value) if isinstance(value, str) else None
+
+
 class ReplyScanner:
-    """Incremental scan state for `watch_for_reply`, exported for tests."""
+    """Incremental scan state for `watch_for_reply`, exported for tests.
+
+    Only lines written for the message count. Lines dated before the line the message arrived in
+    are skipped: when Claude Code compacts the conversation it can append older lines (an earlier
+    turn's end-of-turn text among them) right before the `compact_boundary`. The compaction summary
+    (`isCompactSummary`, usually `turnOrigin: "human"`) is skipped too. Lines without a timestamp
+    are not judged by time, and nothing is when the line the message arrived in has none."""
 
     arrived: bool
     finished: bool
@@ -714,6 +726,8 @@ class ReplyScanner:
         self.finished = False
         self.reply = None
         self._sent_back: str | None = None
+        self._arrived_at: int | None = None
+        """Epoch ms of the line the message arrived in (None: it had no timestamp)."""
 
     def line(self, line: str) -> None:
         """Feeds one transcript line (without the newline)."""
@@ -731,6 +745,7 @@ class ReplyScanner:
             payload = next((entry[k] for k in ("message", "attachment", "content") if entry.get(k) is not None), "")
             if self._from_marker in json.dumps(payload, separators=(",", ":"), ensure_ascii=False):
                 self.arrived = True
+                self._arrived_at = _written_at(entry)
             return
         if not _may_end_reply(line):
             return
@@ -738,8 +753,11 @@ class ReplyScanner:
             entry = json.loads(line)
         except ValueError:
             return
-        if not isinstance(entry, dict) or entry.get("isSidechain") is True:
+        if not isinstance(entry, dict) or entry.get("isSidechain") is True or entry.get("isCompactSummary") is True:
             return
+        written = _written_at(entry)
+        if self._arrived_at is not None and written is not None and written < self._arrived_at:
+            return  # an older line appended late (compaction), not part of the reply
         kind = entry.get("type")
         if kind == "assistant":
             message = entry.get("message")

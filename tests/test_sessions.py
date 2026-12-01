@@ -11,7 +11,22 @@ from pathlib import Path
 
 import pytest
 
-from tests.session_fixtures import assistant_text, claude_home, json_line, peer_message, prompt, write_transcript
+from tests.session_fixtures import (
+    append_lines,
+    assistant_text,
+    at,
+    claude_home,
+    compact_boundary,
+    compact_summary,
+    json_line,
+    peer_message,
+    prompt,
+    queued_message,
+    stop_hook_summary,
+    tool_result,
+    tool_use,
+    write_transcript,
+)
 from voice_coding_mcp import sessions as sessions_module
 from voice_coding_mcp.projects import MatchFailed, MatchOk
 from voice_coding_mcp.sessions import (
@@ -445,6 +460,76 @@ def test_only_owner_prompts_and_end_of_turn_system_lines_end_the_reply() -> None
     owner.line(json_line(peer_message("/p", FROM, "ahoj")))
     owner.line(json_line({**prompt("/p", "new question"), "turnOrigin": "human"}))
     assert owner.finished is True
+
+
+THINKING_END = {
+    "isSidechain": False,
+    "type": "assistant",
+    "message": {
+        "role": "assistant",
+        "stop_reason": "end_turn",
+        "content": [{"type": "thinking", "thinking": "", "signature": "s"}],
+    },
+}
+"""The first line of a final answer: Claude Code writes each content block on its own line."""
+
+
+async def test_a_compaction_right_after_the_message_does_not_bring_back_an_old_reply(real_tmp: Path) -> None:
+    """Seen on 26 Nov 2026: right after the message arrived, auto compaction appended lines of an
+    earlier turn, with their old timestamps, before the compact boundary. Their end-of-turn text came
+    back as the reply while the session was still working on the message."""
+    file = str(real_tmp / "compacted.jsonl")
+    append_lines(file, [at(assistant_text("/p", "Earlier answer."), "2026-11-25T21:19:21.548Z")])
+    watching = asyncio.create_task(
+        watch_for_reply(
+            ReplyWatchOptions(
+                transcript_path=file, offset=os.stat(file).st_size, from_name=FROM, timeout_ms=5000, poll_ms=20
+            )
+        )
+    )
+    arrival = [
+        at(queued_message(FROM, "Založ úkol."), "2026-11-26T07:40:16.567Z"),
+        at(peer_message("/p", FROM, "Založ úkol."), "2026-11-26T07:40:16.611Z"),
+    ]
+    earlier_turn = [
+        at(tool_use("/p", "mcp__ccd_turn__wrap_up", {}), "2026-11-25T19:41:55.757Z"),
+        at(tool_result("/p", "ok"), "2026-11-25T19:41:55.776Z"),
+        at(assistant_text("/p", "Návrh nákladů."), "2026-11-25T19:42:10.774Z"),
+        at(stop_hook_summary(), "2026-11-25T19:42:10.824Z"),
+    ]
+    compaction = [
+        at(compact_boundary("/p"), "2026-11-26T07:40:16.777Z"),
+        at(compact_summary("/p"), "2026-11-25T22:13:57.483Z"),
+    ]
+    append_lines(file, [*arrival, *earlier_turn, *compaction])
+    await asyncio.sleep(0.06)
+    assert not watching.done()
+    reply = [
+        at(tool_use("/p", "mcp__linear__save_issue", {}), "2026-11-26T07:40:35.298Z"),
+        at(tool_result("/p", "HP-39"), "2026-11-26T07:40:39.664Z"),
+        at(THINKING_END, "2026-11-26T07:40:55.521Z"),
+        at(assistant_text("/p", "Založil jsem HP-39."), "2026-11-26T07:40:55.537Z"),
+        at(stop_hook_summary(), "2026-11-26T07:40:55.560Z"),
+    ]
+    append_lines(file, reply)
+    result = await watching
+    assert result == ReplyWatchResult(arrived=True, finished=True, reply="Založil jsem HP-39.", aborted=False)
+
+
+def test_a_compaction_summary_or_an_older_owner_prompt_does_not_end_the_reply() -> None:
+    scan = ReplyScanner(FROM)
+    scan.line(json_line(at(peer_message("/p", FROM, "ahoj"), "2026-11-26T07:40:16.611Z")))
+    working = {
+        "type": "assistant",
+        "message": {"role": "assistant", "stop_reason": "tool_use", "content": [{"type": "text", "text": "Working."}]},
+    }
+    scan.line(json_line(at(working, "2026-11-26T07:40:20.000Z")))
+    scan.line(json_line(at(compact_summary("/p"), "2026-11-26T07:41:00.000Z")))
+    scan.line(json_line(at(prompt("/p", "an older question"), "2026-11-26T07:30:00.000Z")))
+    assert scan.finished is False
+    scan.line(json_line(at(assistant_text("/p", "Hotovo."), "2026-11-26T07:41:30.000Z")))
+    assert scan.finished is True
+    assert scan.best_reply == "Hotovo."
 
 
 async def test_reads_a_big_append_in_bounded_chunks(real_tmp: Path, monkeypatch: pytest.MonkeyPatch) -> None:
