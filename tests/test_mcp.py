@@ -191,6 +191,8 @@ async def test_has_the_ten_tools_with_the_design_annotations_and_server_instruct
         "rozdělaná práce",
         "resume_task_in_remote_control",
         "remote_control true",
+        "Act only on a finished request",
+        "Do not create anything twice",
     ]:
         assert needle in instructions, needle
     for tool in tools:
