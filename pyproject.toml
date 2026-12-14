@@ -28,7 +28,7 @@ dependencies = [
     "uvicorn==0.54.0",
     # Maintained successor of httpx (pydantic/httpx2); already required by mcp. Used for CIMD and notify.
     "httpx2==2.16.2",
-    "pydantic==2.14.3",
+    "pydantic==2.14.4",
 ]
 
 [project.urls]
