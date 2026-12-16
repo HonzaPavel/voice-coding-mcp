@@ -25,7 +25,7 @@ dependencies = [
     # versions and 2026-07-28). Brings anyio, httpx2, sse-starlette, python-multipart transitively.
     "mcp==2.3.0",
     "starlette==1.10.0",
-    "uvicorn==0.54.0",
+    "uvicorn==0.55.0",
     # Maintained successor of httpx (pydantic/httpx2); already required by mcp. Used for CIMD and notify.
     "httpx2==2.16.2",
     "pydantic==2.14.4",
