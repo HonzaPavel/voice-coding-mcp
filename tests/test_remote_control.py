@@ -72,6 +72,19 @@ class Env:
         )
 
 
+async def open_stale(env: Env, task: Task) -> RcOpened:
+    """Opens `task` as a session without Remote Control and waits until the live registry lists it
+    (its process registers itself independently of the launcher, maybe after `open` has returned)."""
+    rc = env.rc(bg="stale", link_wait_ms=300)
+    opened = await rc.open(task, session_busy=False, opened={})
+    assert isinstance(opened, RcOpened)
+    for _ in range(500):
+        if opened.session_id in rc.read_live():
+            return opened
+        await asyncio.sleep(0.02)
+    raise AssertionError("the fake background session did not register")
+
+
 @pytest.fixture
 def env(real_tmp: Path, log_capture: LogCapture) -> Iterator[Env]:
     project = real_tmp / "projects" / "Alpha App"
@@ -396,8 +409,7 @@ async def test_limits_the_number_of_open_sessions(env: Env) -> None:
 
 async def test_reopens_a_session_that_lost_remote_control(env: Env) -> None:
     task = make_task(env)
-    first = await env.rc(bg="stale", link_wait_ms=300).open(task, session_busy=False, opened={})
-    assert isinstance(first, RcOpened)
+    first = await open_stale(env, task)
     assert first.link is None
     rc = env.rc()
     entry = rc.read_live()[SESSION]
@@ -422,7 +434,7 @@ async def test_reopens_a_session_that_lost_remote_control(env: Env) -> None:
 
 async def test_reopens_a_running_session_task_that_lost_remote_control(env: Env) -> None:
     task = make_task(env, status="done")
-    await env.rc(bg="stale", link_wait_ms=300).open(task, session_busy=False, opened={})
+    await open_stale(env, task)
     session_task = make_task(env, status="running", remote_control=True, remote_session_id=SESSION, bg_id=SESSION[:8])
     result = await env.rc().open(session_task, session_busy=False, opened={SESSION: session_task})
     assert isinstance(result, RcOpened)
@@ -800,7 +812,7 @@ async def test_only_if_is_checked_under_the_lock_with_the_live_session(env: Env)
 
 async def test_a_stale_session_that_does_not_go_is_not_launched_a_second_time(env: Env) -> None:
     task = make_task(env)
-    await env.rc(bg="stale", link_wait_ms=300).open(task, session_busy=False, opened={})
+    await open_stale(env, task)
     list_background(env)
     frozen = read_live_sessions(env.home)
     # The stop works, but the registry keeps listing the session (it has not ended yet).
